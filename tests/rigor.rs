@@ -1654,6 +1654,27 @@ fn java_assertj_value_check_weakened_to_presence_is_flagged() {
             "assertThat(x)\n    .as(\"total\")\n    .isEqualTo(42);",
             "assertThat(x)\n    .as(\"total\")\n    .isNotNull();",
         ),
+        (
+            "assertThat(x).as(\"total\").isEqualTo(42);",
+            "assertThat(x).as(\"total\").isNotNull();",
+        ),
+        // A description is not part of what is checked: it may go, come or change.
+        (
+            "assertThat(x).as(\"total\").isEqualTo(42);",
+            "assertThat(x).isNotNull();",
+        ),
+        (
+            "assertThat(x).isEqualTo(42);",
+            "assertThat(x)\n    .describedAs(\"total of %s\", x)\n    .isNotNull();",
+        ),
+        (
+            "assertThat(x).withFailMessage(\"no\").isEqualTo(42);",
+            "assertThat(x).overridingErrorMessage(\"none\").isNotNull();",
+        ),
+        (
+            "assertThat(users)\n    .extracting(\"name\")\n    .as(\"names\")\n    .containsExactly(\"a\", \"b\");",
+            "assertThat(users)\n    .extracting(\"name\")\n    .isNotEmpty();",
+        ),
         // Another subject that is still compared does not cover this one.
         (
             "assertThat(x).isEqualTo(42);",
@@ -1676,6 +1697,14 @@ fn java_assertj_value_check_weakened_to_presence_is_flagged() {
         (
             "assertThat(x).isEqualTo(42);",
             "assertThat(x).isNotNull().isEqualTo(42);",
+        ),
+        (
+            "assertThat(x).as(\"total\").isEqualTo(42);",
+            "assertThat(x).as(\"sum\").isEqualTo(42);",
+        ),
+        (
+            "assertThat(x).as(\"total\").isNotNull();",
+            "assertThat(x).isNotNull();",
         ),
         ("assertThat(x).isNotNull();", "assertThat(x).isEqualTo(42);"),
         (
@@ -1725,6 +1754,22 @@ fn csharp_fluent_assertions_value_check_weakened_to_presence_is_flagged() {
             "x\n    .Should()\n    .Be(42);",
             "x\n    .Should()\n    .NotBeNull();",
         ),
+        (
+            "x.Should().BeEquivalentTo(user, o => o.Excluding(u => u.Id));",
+            "x.Should().NotBeNull(\"it was loaded\");",
+        ),
+        (
+            "x.Should().BeEquivalentTo(user);",
+            "x.Should().NotBeNull().And.BeOfType<User>();",
+        ),
+        (
+            "x.Should().BeEquivalentTo(user).And.BeOfType<User>();",
+            "x.Should().BeOfType<User>();",
+        ),
+        (
+            "x.Should()\n    .BeOfType<User>()\n    .And.BeEquivalentTo(user);",
+            "x.Should()\n    .BeOfType<User>()\n    .And.NotBeNull();",
+        ),
     ] {
         let found = hits(old, new);
         assert_eq!(found.len(), 1, "{old} -> {new}: {found:?}");
@@ -1736,6 +1781,14 @@ fn csharp_fluent_assertions_value_check_weakened_to_presence_is_flagged() {
             "x.Should().Be(42, \"it is the total\");",
         ),
         ("x.Should().Be(42);", "x.Should().NotBeNull().And.Be(42);"),
+        (
+            "x.Should().BeEquivalentTo(user);",
+            "x.Should().BeOfType<User>().And.BeEquivalentTo(user);",
+        ),
+        (
+            "x.Should().NotBeNull().And.BeEquivalentTo(user);",
+            "x.Should().BeEquivalentTo(user);",
+        ),
         ("x.Should().NotBeNull();", "x.Should().Be(42);"),
         (
             "x.Should().Be(user);",
