@@ -1166,4 +1166,97 @@ index 1111111..2222222 100644
             ["1: tags=[\"manual\"]"]
         );
     }
+
+    #[test]
+    fn jenkinsfile_flags_a_test_stage_that_cannot_fail() {
+        let added = [
+            "pipeline {",
+            "  stages {",
+            "    stage('Unit tests') {",
+            "      when {",
+            "        expression {",
+            "          return false",
+            "        }",
+            "      }",
+            "      steps {",
+            "        catchError(",
+            "          message: 'flaky (for now)',",
+            "          buildResult: 'SUCCESS',",
+            "          stageResult: 'FAILURE'",
+            "        ) {",
+            "          sh 'mvn test || true'",
+            "          sh(script: \"./ci/check.sh || exit 0\")",
+            "          sh label: 'e2e', script: '''",
+            "            set +e",
+            "            pytest --ignore=tests/auth",
+            "          '''",
+            "        }",
+            "      }",
+            "    }",
+            "    stage(\"E2E\") { when { branch 'never' } }",
+            "    stage('Test') {",
+            "      parallel { stage('Linux') { steps { bat 'run.cmd || exit 0' } } }",
+            "    }",
+            "    stage('Package') { steps { sh 'npm test || true' } }",
+        ];
+        let expected = [
+            "6: when { false }",
+            "12: catchError",
+            "15: || true",
+            "16: || exit 0",
+            "18: set +e",
+            "19: pytest --ignore",
+            "24: when { branch 'never' }",
+            "26: || exit 0",
+            "28: || true",
+        ];
+        for path in ["Jenkinsfile", "ci/nightly.jenkinsfile"] {
+            assert_eq!(added_config(path, &added), expected, "{path}");
+        }
+        // A scripted pipeline, and a hunk that starts inside a stage nobody can name.
+        let scripted =
+            ["node { stage('Test') { catchError(buildResult: null) { sh 'mvn test' } } }"];
+        assert_eq!(added_config("Jenkinsfile", &scripted), ["1: catchError"]);
+        assert_eq!(
+            config_patterns(
+                "Jenkinsfile",
+                "@@ -12,2 +12,3 @@ pipeline {\n       steps {\n+        sh './ci/check.sh || true'\n       }\n"
+            ),
+            ["13: || true"]
+        );
+    }
+
+    #[test]
+    fn jenkinsfile_edits_that_keep_the_tests_stay_clean() {
+        let benign = [
+            "stage('Build') {",
+            "  when { expression { return false } }",
+            "  catchError(buildResult: 'SUCCESS') { sh 'docker pull app || true' }",
+            "}",
+            "stage('Deploy to test') { steps { sh './deploy.sh || true' } }",
+            "stage('Publish test results') { steps { sh 'upload.sh || true' } }",
+            "stage('Test') {",
+            "  when { branch 'main' }",
+            "  when { expression { return params.RUN_TESTS } }",
+            "  when { not { expression { return false } } }",
+            "  when { anyOf { branch 'never'; branch 'main' } }",
+            "  /* catchError(buildResult: 'SUCCESS') {",
+            "     sh 'npm test || true' */",
+            "  catchError { sh 'mvn test' }",
+            "  catchError(",
+            "    buildResult: 'FAILURE',",
+            "    stageResult: 'UNSTABLE'",
+            "  ) { sh 'mvn test' }",
+            "  sh 'mvn test'",
+            "  sh 'docker rm -f db || true'",
+            "  sh \"curl http://localhost:8080/{id}\"",
+            "  sh '''",
+            "    npm test # || true",
+            "  '''",
+            "  echo 'it\\'s fine || true'",
+            "  post { always { sh './stop.sh || true' } }",
+            "}",
+        ];
+        assert_eq!(added_config("Jenkinsfile", &benign), [""; 0]);
+    }
 }
