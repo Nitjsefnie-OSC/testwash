@@ -633,4 +633,108 @@ index 1111111..2222222 100644
         assert!(res.findings.is_empty(), "got: {:?}", res.findings);
         assert!(res.removed_tests.is_empty(), "got: {:?}", res.removed_tests);
     }
+
+    /// Messages of the `cpp/added-skip` findings of a hunk in a C++ test file.
+    fn skip_messages(hunk: &str) -> Vec<String> {
+        let count = |mark| hunk.lines().filter(|l| !l.starts_with(mark)).count();
+        let diff = format!(
+            "diff --git a/tests/parser_test.cpp b/tests/parser_test.cpp\n--- a/tests/parser_test.cpp\n+++ b/tests/parser_test.cpp\n@@ -1,{} +1,{} @@\n{hunk}",
+            count('+'),
+            count('-')
+        );
+        analyze(&parse_unified_diff(&diff)[0])
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|f| f.rule_id == "cpp/added-skip")
+            .map(|f| f.message)
+            .collect()
+    }
+
+    #[test]
+    fn catches_catch2_tags_and_doctest_skip() {
+        for (header, message) in [
+            (
+                "+TEST_CASE(\"a\", \"[parser][!hide]\") {",
+                "Added Catch2 hidden-test tag `TEST_CASE(\"a\", \"[parser][!hide]\")`",
+            ),
+            (
+                "-TEST_CASE(\"a\", \"[parser]\") {\n+TEST_CASE(\"a\", \"[parser][.]\") {",
+                "Added Catch2 hidden-test tag `TEST_CASE(\"a\", \"[parser][.]\")`",
+            ),
+            (
+                "-TEST_CASE(\"a\", \"[parser]\") {\n+TEST_CASE(\"a\", \"[.parser]\") {",
+                "Added Catch2 hidden-test tag `TEST_CASE(\"a\", \"[.parser]\")`",
+            ),
+            (
+                " TEST_CASE_METHOD(Fix,\n                  \"a\",\n-                 \"[parser]\") {\n+                 \"[parser]\"\n+                 \"[!ShouldFail]\") {",
+                "Added Catch2 should-fail tag `TEST_CASE_METHOD(Fix, \"a\", \"[parser]\" \"[!ShouldFail]\")`",
+            ),
+            (
+                "+TEMPLATE_TEST_CASE(\"a\", \"[.]\", int, std::string) {",
+                "Added Catch2 hidden-test tag `TEMPLATE_TEST_CASE(\"a\", \"[.]\", int, std::string)`",
+            ),
+            (
+                "-TEST_CASE(\"a\") {\n+TEST_CASE(\"a\" * doctest::skip()) {",
+                "Added doctest skip `doctest::skip()`",
+            ),
+            (
+                " TEST_CASE(\"a\"\n+          * doctest::skip(true)\n           * doctest::timeout(5)) {",
+                "Added doctest skip `doctest::skip(true)`",
+            ),
+            (
+                "+TEST_CASE_TEMPLATE(\"a\" * doctest::skip(), T, int, float) {",
+                "Added doctest skip `doctest::skip()`",
+            ),
+        ] {
+            let hunk = format!("{header}\n   CHECK(parse(\"a\") == 1);\n }}\n");
+            assert_eq!(skip_messages(&hunk), [message], "{header}");
+        }
+    }
+
+    #[test]
+    fn ignores_catch2_and_doctest_headers_that_mask_nothing_new() {
+        for header in [
+            "+TEST_CASE(\"reads [.] and [!hide]\", \"[parser]\") {",
+            "+TEST_CASE(\"a\", \"[parser][v1.2][!mayfail]\") {",
+            "-TEST_CASE(\"a\", \"[parser][!hide]\") {\n+TEST_CASE(\"b\", \"[.][parser]\") {",
+            " TEST_CASE(\"a\",\n-          \"[.]\"\n+          \"[parser]\"\n           \"[.]\") {",
+            "-TEST_CASE(\"a\", \"[.]\") {\n+TEST_CASE(\"a\") {",
+            "+TEST_CASE(\"a\" * doctest::skip(false)) {",
+            "-TEST_CASE(\"a\" * doctest::skip()) {\n+TEST_CASE(\"b\" * doctest::skip()) {",
+            "+TEST_CASE(\"a\" * doctest::description(\"doctest::skip()\")) {",
+        ] {
+            let hunk = format!("{header}\n   CHECK(parse(\"a\") == 1);\n }}\n");
+            let hits = skip_messages(&hunk);
+            assert!(hits.is_empty(), "{header}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn friend_test_and_suite_instantiations_are_no_test_cases() {
+        for line in [
+            "  FRIEND_TEST(ParserTest, ReadsTokens);",
+            "  FRIEND_TEST(ParserTest, DISABLED_ReadsTokens);",
+            "INSTANTIATE_TEST_SUITE_P(All, ParserTest, ::testing::Values(1, 2));",
+            "INSTANTIATE_TYPED_TEST_SUITE_P(My, ParserTest, ParserTypes);",
+            "TYPED_TEST_SUITE(ParserTest, ParserTypes);",
+            "REGISTER_TYPED_TEST_SUITE_P(ParserTest, ReadsTokens, Fails);",
+        ] {
+            for (open, close) in [("", ""), (" class Parser {\n", " };\n")] {
+                for mark in ['-', '+'] {
+                    let diff = format!(
+                        "diff --git a/src/parser_test.cc b/src/parser_test.cc\n--- a/src/parser_test.cc\n+++ b/src/parser_test.cc\n@@ -1,5 +1,5 @@\n{open}{mark}{line}\n{close}"
+                    );
+                    let res = analyze(&parse_unified_diff(&diff)[0]).unwrap();
+                    assert!(res.findings.is_empty(), "{diff}: {:?}", res.findings);
+                    assert!(
+                        res.removed_tests.is_empty(),
+                        "{diff}: {:?}",
+                        res.removed_tests
+                    );
+                    assert!(res.added_tests.is_empty(), "{diff}: {:?}", res.added_tests);
+                }
+            }
+        }
+    }
 }
