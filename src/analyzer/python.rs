@@ -980,4 +980,83 @@ index 1111111..2222222 100644
             ["Error python/assertion-weakened - assert add(n, 0) == n  + assert add(n, 0)"]
         );
     }
+
+    #[test]
+    fn a_parametrized_test_that_stays_with_fewer_cases_is_flagged() {
+        let whole = " @pytest.mark.parametrize(\"a, b\", [
+     (1, 2),
+-    (3, 4),
+ ])
+ def test_adds(a, b):
+";
+        let end_only = "         (0, 1),
+         (1, 2),
+-        (3, 4),
+         pytest.param(5, 6, id=\"it's (big\"),
+     ])
+     def test_adds(self, a, b):
+";
+        let start_only = "     @pytest.mark.parametrize(
+         argnames=\"a, b\",
+         argvalues=[
+-            (3, 4),
+             (5, 6),
+             (7, 8),
+";
+        let without_test = " @pytest.mark.parametrize(\"a, b\", [
+-    (3, 4),
+     (5, 6),
+     (7, 8),
+ ])
+";
+        let one_line = "\
+-@pytest.mark.parametrize(\"a, b\", [(1, 2), (3, 4)])
++@pytest.mark.parametrize(\"a, b\", [(1, 2)])
+ def test_adds(a, b):
+";
+        for hunk in [whole, end_only, start_only, without_test, one_line] {
+            assert_eq!(
+                findings_of_hunk("tests/test_calc.py", hunk),
+                ["Error python/deleted-test (3, 4)"],
+                "{hunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn edited_and_moved_parametrize_cases_are_clean() {
+        for change in [
+            "-    (3, 4),\n+    (3, 5),\n ])\n",
+            "-    (3, 4),\n+    *MORE_SUMS,\n ])\n",
+            "-    # (3, 4),\n ])\n",
+            "-], ids=[\"a\", \"b\"])\n+], ids=[\"a\"])\n",
+        ] {
+            let hunk = format!(
+                " @pytest.mark.parametrize(\"a, b\", [\n     (1, 2),\n{change} def test_adds(a, b):\n"
+            );
+            assert_eq!(
+                findings_of_hunk("tests/test_calc.py", &hunk),
+                [""; 0],
+                "{hunk}"
+            );
+        }
+        let moved = "\
+-@pytest.mark.parametrize(\"a, b\", [(1, 2), (3, 4)])
++@pytest.mark.parametrize(\"a, b\", SUMS)
+ def test_adds(a, b):
+";
+        let list_of_a_call = "         (1, 2),
+-        (3, 4),
+     ])
+ 
+ def test_adds():
+";
+        for hunk in [moved, list_of_a_call] {
+            assert_eq!(
+                findings_of_hunk("tests/test_calc.py", hunk),
+                [""; 0],
+                "{hunk}"
+            );
+        }
+    }
 }

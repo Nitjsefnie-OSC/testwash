@@ -401,7 +401,10 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer::{findings_in_section, findings_of_hunk};
     use crate::diff::parse_unified_diff;
+
+    const PATH: &str = "calc/add_test.go";
 
     #[test]
     fn flags_go_build_ignore_tags_in_test_files() {
@@ -492,5 +495,118 @@ index 1111111..2222222 100644
             .filter(|f| f.rule_id == "go/added-skip")
             .collect();
         assert_eq!(skips.len(), 1, "expected 1 subtest skip: {skips:?}");
+    }
+
+    #[test]
+    fn a_table_test_that_stays_with_fewer_rows_is_flagged() {
+        let test = "func TestAdd(t *testing.T) {";
+        let whole = " \ttests := []struct{ a, want int }{
+ \t\t{1, 2},
+-\t\t{3, 4},
+ \t}
+ \tfor _, tt := range tests {
+";
+        let end_only = " \t\t{0, 1},
+ \t\t{1, 2},
+-\t\t{3, 4},
+ \t}
+ 
+ \tfor _, tt := range tests {
+ \t\tt.Run(tt.name, func(t *testing.T) {
+";
+        let from_the_type = " \t\twant int
+ \t}{
+ \t\t{1, 2},
+-\t\t{3, 4},
+ \t\t{5, 6},
+ \t\t{7, 8},
+ \t\t{9, 10},
+";
+        let in_the_loop = " \tfor _, tt := range []struct{ a, want int }{
+-\t\t{3, 4},
+ \t\t{5, 6},
+ \t} {
+";
+        for hunk in [whole, end_only, from_the_type, in_the_loop] {
+            assert_eq!(
+                findings_in_section(PATH, test, hunk),
+                ["Error go/deleted-test {3, 4}"],
+                "{hunk}"
+            );
+        }
+
+        let rows = " \t{0, 1},
+ \t{1, 2},
+ \t{2, 3},
+-\t{3, 4},
+";
+        for end in ["", " }\n \n func TestAdd(t *testing.T) {\n"] {
+            assert_eq!(
+                findings_in_section(PATH, "var addTests = []struct {", &format!("{rows}{end}")),
+                ["Error go/deleted-test {3, 4}"],
+                "{end}"
+            );
+        }
+        let map = " func TestAdd(t *testing.T) {
+ \tcases := map[string]testCase{
+-\t\t\"three\": {3, 4},
+ \t\t\"five\":  {5, 6},
+ \t}
+";
+        assert_eq!(
+            findings_of_hunk(PATH, map),
+            ["Error go/deleted-test \"three\": {3, 4}"]
+        );
+    }
+
+    #[test]
+    fn edited_rows_and_other_lists_are_clean() {
+        let test = "func TestAdd(t *testing.T) {";
+        let edited = " \ttests := []struct{ a, want int }{
+-\t\t{3, 4},
++\t\t{3, 5},
+ \t}
+";
+        let expected = " \twant := []struct{ a, b int }{
+ \t\t{1, 2},
+-\t\t{3, 4},
+ \t}
+ \tprint([]struct{ a, b int }{
+-\t\t{3, 4},
+ \t\t{5, 6},
+ \t})
+";
+        let list_in_a_row = " \ttests := []struct{ in []struct{ a int } }{
+ \t\t{in: []struct{ a int }{
+ \t\t\t{1},
+-\t\t\t{3},
++\t\t\t{5}, {6},
+ \t\t}},
+ \t}
+";
+        let statements = " \t\tsetUp(t)
+-\t\tt.Log(\"ready\")
+ \t}
+ \tfor _, tt := range tests {
+";
+        for hunk in [edited, expected, list_in_a_row, statements] {
+            assert_eq!(findings_in_section(PATH, test, hunk), [""; 0], "{hunk}");
+        }
+        // The table of the section ended above the hunk.
+        let after_the_table = " // TestSub subtracts.
+ func TestSub(t *testing.T) {
+-\tt.Log(\"ready\")
+ \trun(t)
+ }
+-func TestMul(t *testing.T) {}
+";
+        assert_eq!(
+            findings_in_section(PATH, "var addTests = []struct {", after_the_table),
+            ["Error go/deleted-test func TestMul(...)"]
+        );
+        assert_eq!(
+            findings_of_hunk("calc/add.go", &expected.replace("want", "tests")),
+            [""; 0]
+        );
     }
 }

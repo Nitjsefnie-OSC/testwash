@@ -521,4 +521,59 @@ mod tests {
             ["Error php/deleted-test function adds()"]
         );
     }
+
+    #[test]
+    fn a_method_that_stays_with_fewer_test_with_attributes_is_flagged() {
+        let whole = "     #[TestWith([1, 2])]
+-    #[TestWith([3, 4])]
+     public function testAdds(int $a, int $b): void
+     {
+";
+        let grouped = "\
+-    #[TestWith([1, 2]), TestWith([3, 4])]
++    #[TestWith([1, 2])]
+     public function testAdds(int $a, int $b): void
+     {
+";
+        let cut = "     #[Test]
+-    #[TestWith([3, 4])]
+     #[TestWith([5, 6])]
+     #[TestWith([7, 8])]
+     #[TestWith([9, 10])]
+";
+        for hunk in [whole, grouped, cut] {
+            assert_eq!(
+                findings_of_hunk(PATH, hunk),
+                ["Error php/deleted-test TestWith([3, 4])"],
+                "{hunk}"
+            );
+        }
+        let json = "     #[\\PHPUnit\\Framework\\Attributes\\TestWithJson('[1, 2]')]
+-    #[\\PHPUnit\\Framework\\Attributes\\TestWithJson('[3, 4]')]
+     public function testAdds(int $a, int $b): void
+";
+        assert_eq!(
+            findings_of_hunk(PATH, &format!("{json}     {{\n     }}\n")),
+            ["Error php/deleted-test \\PHPUnit\\Framework\\Attributes\\TestWithJson('[3, 4]')"]
+        );
+    }
+
+    #[test]
+    fn edited_and_moved_test_with_cases_are_clean() {
+        for new in [
+            "#[TestWith([1, 2])]\n+    #[TestWith([3, 5])]",
+            "#[DataProvider('sums')]",
+        ] {
+            let hunk = format!(
+                "\
+-    #[TestWith([1, 2])]
+-    #[TestWith([3, 4])]
++    {new}
+     public function testAdds(int $a, int $b): void
+     {{
+"
+            );
+            assert_eq!(findings_of_hunk(PATH, &hunk), [""; 0], "{hunk}");
+        }
+    }
 }

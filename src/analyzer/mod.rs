@@ -396,12 +396,18 @@ where
 /// `Severity rule evidence` of each finding of one hunk, given without its header.
 #[cfg(test)]
 fn findings_of_hunk(path: &str, hunk: &str) -> Vec<String> {
+    findings_in_section(path, "", hunk)
+}
+
+/// The same with the line that git writes after the second `@@`.
+#[cfg(test)]
+fn findings_in_section(path: &str, section: &str, hunk: &str) -> Vec<String> {
     let count = |side: char| {
         let lines = hunk.lines();
         lines.filter(|l| l.starts_with([' ', side])).count()
     };
     let diff = format!(
-        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -9,{} +9,{} @@\n{hunk}",
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -9,{} +9,{} @@ {section}\n{hunk}",
         count('-'),
         count('+')
     );

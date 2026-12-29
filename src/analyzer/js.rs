@@ -1024,4 +1024,70 @@ index 1111111..2222222 100644
             ["Error js/deleted-test test.skipIf(isWindows)('a', run);"]
         );
     }
+
+    #[test]
+    fn an_each_table_that_stays_with_fewer_cases_is_flagged() {
+        let whole = " test.each([
+   [1, 2],
+-  [3, 4],
+ ])('adds %i', (a, b) => {
+";
+        let end_only = "   [0, 1],
+   [1, 2],
+-  [3, 4],
+   [5, 6],
+ ] as const)('adds %i', (a, b) => {
+";
+        let start_only = " describe('sums', () => {
+   it.each([
+-    [3, 4],
+     [5, 6],
+     [7, 8],
+";
+        let one_line = "\
+-test.each([[1, 2], [3, 4]])('adds %i', (a, b) => {
++test.each([[1, 2]])('adds %i', (a, b) => {
+   expect(add(a, 1)).toBe(b);
+ });
+";
+        for hunk in [whole, end_only, start_only, one_line] {
+            assert_eq!(
+                findings_of_hunk(PATH, hunk),
+                ["Error js/deleted-test [3, 4]"],
+                "{hunk}"
+            );
+        }
+        let rows_of_objects = "     b: 2,
+   },
+-  { a: 3, b: 4 },
+ ])('adds $a', ({ a, b }) => {
+";
+        assert_eq!(
+            findings_of_hunk(PATH, rows_of_objects),
+            ["Error js/deleted-test { a: 3, b: 4 }"]
+        );
+    }
+
+    #[test]
+    fn edited_moved_and_added_each_cases_are_clean() {
+        for (old, new) in [
+            ("test.each([[1, 2], [3, 4]])", "test.each([[1, 2], [3, 5]])"),
+            ("test.each([[1, 2], [3, 4]])", "test.each(sums)"),
+            ("test.each([[1, 2], [3, 4]])", "test.each([...sums])"),
+            ("test.each([[1, 2]])", "test.each([[1, 2], [3, 4]])"),
+        ] {
+            let hunk = format!("-{old}('adds %i', run);\n+{new}('adds %i', run);\n");
+            assert_eq!(findings_of_hunk(PATH, &hunk), [""; 0], "{hunk}");
+        }
+        let other_lists = " _.each([
+-  [3, 4],
+   [5, 6],
+ ], run);
+ const sums = [
+-  [3, 4],
+   [5, 6],
+ ];
+";
+        assert_eq!(findings_of_hunk(PATH, other_lists), [""; 0]);
+    }
 }
