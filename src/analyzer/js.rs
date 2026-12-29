@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
+use crate::analyzer::cases::{closed, list_cases, reopened, unmatched, Cases, UNSEEN};
 use crate::analyzer::{
     build_hunk_side, cancel_unchanged, file_contains_any, is_self_comparison, is_test_path,
     normalize_ws, touches_changed, FileAnalysis,
@@ -155,14 +156,41 @@ fn conditional_test_base<'a>(func: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
 }
 
 fn first_arg_text(node: Node<'_>, src: &[u8]) -> Option<String> {
-    let args = node.child_by_field_name("arguments")?;
-    let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
-        if child.is_named() {
-            return child.utf8_text(src).ok().map(normalize_ws);
-        }
+    let arg = node.child_by_field_name("arguments")?.named_child(0)?;
+    arg.utf8_text(src).ok().map(normalize_ws)
+}
+
+/// Title of the test that a `test.each(table)` call makes: `adds %i` in `test.each(table)('adds %i', fn)`.
+fn each_title(each: Node<'_>, src: &[u8]) -> Option<String> {
+    let test = each
+        .parent()
+        .filter(|call| call.child_by_field_name("function") == Some(each))?;
+    let title = first_arg_text(test, src)?;
+    Some(title.trim_matches(['\'', '"', '`']).to_string())
+}
+
+/// The table of a `test.each(table)` call, without `as const` and the like.
+fn each_table(each: Node<'_>) -> Option<Node<'_>> {
+    let mut table = each.child_by_field_name("arguments")?;
+    while matches!(
+        table.kind(),
+        "arguments" | "as_expression" | "satisfies_expression" | "parenthesized_expression"
+    ) {
+        table = table.named_child(0)?;
     }
-    None
+    Some(table)
+}
+
+/// Start of a `test.each([` table that the hunk only shows the end of: `])(` and the title.
+fn each_head(snippet: &str) -> Option<String> {
+    let (closing, _) = unmatched(snippet, "//");
+    let end = (1..closing.len()).find(|&i| {
+        let (at, ch) = closing[i];
+        let title = snippet[at + 1..].trim_start().strip_prefix('(');
+        (closing[i - 1].1, ch) == (']', ')')
+            && title.is_some_and(|t| t.trim_start().starts_with(['\'', '"', '`']))
+    })?;
+    Some(reopened("test.each([", &closing[..end - 1]))
 }
 
 /// Detect `node:test` style option-object flags such as `test('name', { skip: true }, fn)`.
@@ -280,6 +308,9 @@ struct JsSideItems {
     expects: Vec<JsExpect>,
     aliases: HashMap<String, String>,
     each_calls: Vec<JsEach>,
+    /// Key in `tests` and title of each `.each` test.
+    each_titles: Vec<(String, String)>,
+    cases: Cases,
 }
 
 fn extract_side_items(
@@ -306,6 +337,14 @@ fn extract_side_items(
         }
     }
     let mut padded = snippet.to_string();
+    let (_, opening) = unmatched(snippet, "//");
+    let is_table_cut = opening
+        .iter()
+        .any(|&(at, ch)| ch == '(' && snippet[..at].ends_with(".each"));
+    if is_table_cut {
+        padded.push_str(&closed(&opening));
+        (open_braces, open_parens) = (0, 0);
+    }
     if open_braces > 0 {
         padded.push_str(&"}".repeat(open_braces as usize));
     }
@@ -364,6 +403,15 @@ fn extract_side_items(
                         let func_text = resolved.as_deref().unwrap_or(&raw_func_text);
                         let f_start = func.start_position().row;
                         let f_end = func.end_position().row;
+
+                        if func_text.ends_with(".each") {
+                            if let Some(table) = each_table(node) {
+                                let title = each_title(node, src);
+                                let title = title.as_deref().unwrap_or(UNSEEN);
+                                let cases = list_cases(table, table.kind() == "array", src);
+                                out.cases.add(title, cases, line_map, 0);
+                            }
+                        }
 
                         if is_skip_or_only_callee(func_text) {
                             if let Some(line_no) = touches_changed(f_start, f_end, line_map, 0) {
@@ -444,10 +492,16 @@ fn extract_side_items(
                                 {
                                     let ev =
                                         lines.get(f_start).copied().unwrap_or(func_text).trim();
+                                    let key = format!("{func_text}({arg})");
+                                    if let Some(title) =
+                                        each_title(node, src).filter(|_| func_text.contains('.'))
+                                    {
+                                        out.each_titles.push((key.clone(), title));
+                                    }
                                     out.tests.push(JsItem {
                                         line: line_no,
                                         evidence: ev.to_string(),
-                                        key: format!("{func_text}({arg})"),
+                                        key,
                                     });
                                 }
                                 find_early_returns_in_test_call(node, src, &lines, line_map, out);
@@ -598,8 +652,13 @@ pub fn analyze(file: &FileDiff, lang: Language) -> Result<FileAnalysis> {
     let mut add = JsSideItems::default();
 
     for hunk in &file.hunks {
-        let (old_src, old_map) = build_hunk_side(&hunk.lines, LineKind::Removed, false);
-        let (new_src, new_map) = build_hunk_side(&hunk.lines, LineKind::Added, false);
+        let (mut old_src, old_map) = build_hunk_side(&hunk.lines, LineKind::Removed, false);
+        let (mut new_src, new_map) = build_hunk_side(&hunk.lines, LineKind::Added, false);
+        if is_test_path(&path) {
+            for side in [&mut old_src, &mut new_src] {
+                side.insert_str(0, &each_head(side).unwrap_or_default());
+            }
+        }
 
         extract_side_items(&mut parser, &old_src, &old_map, &mut rem);
         extract_side_items(&mut parser, &new_src, &new_map, &mut add);
@@ -673,7 +732,13 @@ pub fn analyze(file: &FileDiff, lang: Language) -> Result<FileAnalysis> {
     let (mut rem_each, add_each) = cancel_unchanged(rem.each_calls, add.each_calls, |e| {
         format!("{}:{}", e.callee, e.is_empty)
     });
-    let mut emptied_each_keys: HashSet<String> = HashSet::new();
+    // An `.each` test whose table changes on its first line stays: only its cases are compared.
+    let mut kept_each_keys: HashSet<String> = rem
+        .each_titles
+        .into_iter()
+        .filter(|(_, title)| add.each_titles.iter().any(|(_, added)| added == title))
+        .map(|(key, _)| key)
+        .collect();
     for add_e in add_each {
         if !add_e.is_empty {
             continue;
@@ -683,7 +748,7 @@ pub fn analyze(file: &FileDiff, lang: Language) -> Result<FileAnalysis> {
             .position(|r| !r.is_empty && r.callee == add_e.callee)
         {
             let rem_e = rem_each.swap_remove(pos);
-            emptied_each_keys.insert(format!("{}({})", rem_e.callee, rem_e.arg));
+            kept_each_keys.insert(format!("{}({})", rem_e.callee, rem_e.arg));
             findings.push(Finding {
                 rule_id: "js/added-skip".to_string(),
                 severity: Severity::Error,
@@ -695,6 +760,11 @@ pub fn analyze(file: &FileDiff, lang: Language) -> Result<FileAnalysis> {
             });
         }
     }
+
+    findings.extend(
+        rem.cases
+            .lost_findings(add.cases, "js/deleted-test", lang, &path, "Test"),
+    );
 
     let skipped_args: HashSet<&str> = new_skips
         .iter()
@@ -708,7 +778,7 @@ pub fn analyze(file: &FileDiff, lang: Language) -> Result<FileAnalysis> {
     let out_removed_tests = del_tests
         .into_iter()
         .filter(|item| {
-            if emptied_each_keys.contains(&item.key) {
+            if kept_each_keys.contains(&item.key) {
                 return false;
             }
             let arg = item.key.split_once('(').map(|(_, rest)| rest).unwrap_or("");

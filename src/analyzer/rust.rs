@@ -525,17 +525,13 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
 
     let out_added_tests = add_tests_left.into_iter().map(|a| a.key).collect();
 
-    for (case, count) in rem_cases.lost(add_cases) {
-        findings.push(Finding {
-            rule_id: "rust/deleted-test".to_string(),
-            severity: Severity::Error,
-            language: Language::Rust,
-            file: path.clone(),
-            line: case.line,
-            message: format!("Test function `{}` lost {count} of its cases", case.method),
-            evidence: case.text,
-        });
-    }
+    findings.extend(rem_cases.lost_findings(
+        add_cases,
+        "rust/deleted-test",
+        Language::Rust,
+        &path,
+        "Test function",
+    ));
 
     let (_, new_ignores) = cancel_unchanged(removed_ignores, added_ignores, |a| a.key.clone());
     for attr in new_ignores {

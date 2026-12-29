@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::analyzer::cases::{Case, CaseKind, Cases};
+use crate::analyzer::cases::{list_rows, CaseKind, CaseRows, Cases, UNSEEN};
 use crate::analyzer::fluent::{FluentChain, FluentChecks};
 use crate::analyzer::{
     build_hunk_side, cancel_unchanged, is_self_comparison, is_test_path, normalize_ws,
@@ -25,8 +25,6 @@ struct JavaAssert {
     evidence: String,
     norm: String,
 }
-
-const DUMMY_METHOD: &str = "__tw_dummy__";
 
 fn new_parser() -> Result<Parser> {
     let mut parser = Parser::new();
@@ -105,13 +103,9 @@ fn is_skip_annotation(name: &str) -> bool {
         || is_conditional_skip_annotation(name)
 }
 
-/// Cases of an annotation, each as `(first row, last row, text)`.
-type CaseRows = Vec<(usize, usize, String)>;
-
 /// Kind of a data annotation, and its cases.
 fn annotation_cases(node: Node<'_>, norm: &str, src: &[u8]) -> Option<(CaseKind, CaseRows)> {
-    let rows = |n: Node<'_>| (n.start_position().row, n.end_position().row);
-    let (first, last) = rows(node);
+    let (first, last) = (node.start_position().row, node.end_position().row);
     let whole = |kind| Some((kind, vec![(first, last, norm.to_string())]));
     match annotation_simple_name(norm) {
         "Test" => whole(CaseKind::PlainTest),
@@ -136,16 +130,7 @@ fn annotation_cases(node: Node<'_>, norm: &str, src: &[u8]) -> Option<(CaseKind,
             let Some(list) = list else {
                 return whole(CaseKind::Case);
             };
-            let mut cursor = list.walk();
-            let cases = list
-                .named_children(&mut cursor)
-                .filter(|c| !c.kind().ends_with("comment"))
-                .filter_map(|c| {
-                    let (first, last) = rows(c);
-                    Some((first, last, normalize_ws(c.utf8_text(src).ok()?)))
-                })
-                .collect();
-            Some((CaseKind::Case, cases))
+            Some((CaseKind::Case, list_rows(list, src)))
         }
         name if name.ends_with("Source") => whole(CaseKind::Source),
         _ => None,
@@ -327,7 +312,7 @@ fn extract_side_items(
         .lines()
         .rfind(|l| !l.trim().is_empty())
         .is_some_and(|l| l.trim_start().starts_with('@'));
-    let padded = format!("{raw_snippet}\nvoid {DUMMY_METHOD}() {{}}\n");
+    let padded = format!("{raw_snippet}\nvoid {UNSEEN}() {{}}\n");
     let raw_snippet = if ends_with_annotation {
         padded.as_str()
     } else {
@@ -369,22 +354,12 @@ fn extract_side_items(
                     .unwrap_or_default();
                 out.cases.methods.insert(method.to_string());
                 for (ann_node, ann_text) in &anns {
-                    let Some((kind, rows)) = annotation_cases(*ann_node, ann_text, src) else {
-                        continue;
-                    };
-                    for (first, last, text) in rows {
-                        if let Some(line) = touches_changed(first, last, line_map, row_offset) {
-                            out.cases.changed.push(Case {
-                                kind,
-                                method: method.to_string(),
-                                text,
-                                line,
-                            });
-                        }
+                    if let Some(cases) = annotation_cases(*ann_node, ann_text, src) {
+                        out.cases.add(method, cases, line_map, row_offset);
                     }
                 }
                 let has_test =
-                    method != DUMMY_METHOD && anns.iter().any(|(_, text)| is_test_annotation(text));
+                    method != UNSEEN && anns.iter().any(|(_, text)| is_test_annotation(text));
                 if has_test {
                     if let Some(name_node) = node.child_by_field_name("name") {
                         if let Ok(name) = name_node.utf8_text(src) {
@@ -533,20 +508,13 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
         .collect();
     let out_added_tests = add_tests_left.into_iter().map(|i| i.key).collect();
 
-    for (case, count) in rem.cases.lost(add.cases) {
-        findings.push(Finding {
-            rule_id: "java/deleted-test".to_string(),
-            severity: Severity::Error,
-            language: Language::Java,
-            file: path.clone(),
-            line: case.line,
-            message: format!(
-                "Java test method `{}` lost {count} of its cases",
-                case.method
-            ),
-            evidence: case.text,
-        });
-    }
+    findings.extend(rem.cases.lost_findings(
+        add.cases,
+        "java/deleted-test",
+        Language::Java,
+        &path,
+        "Java test method",
+    ));
 
     let (_, new_skips) = cancel_unchanged(rem.skips, add.skips, |i| i.key.clone());
     for item in new_skips {

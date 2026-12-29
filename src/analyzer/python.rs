@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
+use crate::analyzer::cases::{
+    closed, list_cases, reopened, unmatched, CaseKind, CaseRows, Cases, UNSEEN,
+};
 use crate::analyzer::{
     build_hunk_side, cancel_unchanged, file_contains_any, is_self_comparison, is_test_path,
     normalize_ws, touches_changed, FileAnalysis,
@@ -389,6 +392,59 @@ fn parse_parametrize_decorator(text: &str) -> Option<(String, bool)> {
     Some((argnames_key, is_empty))
 }
 
+/// Cases of a `@pytest.mark.parametrize(names, values)` decorator.
+fn parametrize_cases(decorator: Node<'_>, src: &[u8]) -> Option<(CaseKind, CaseRows)> {
+    let call = decorator.named_child(0)?;
+    let callee = call.child_by_field_name("function")?.utf8_text(src).ok()?;
+    if callee.rsplit('.').next() != Some("parametrize") {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let mut positional = 0;
+    let values = arguments.named_children(&mut cursor).find_map(|arg| {
+        if arg.kind() == "keyword_argument" {
+            let name = arg.child_by_field_name("name")?.utf8_text(src).ok()?;
+            return arg
+                .child_by_field_name("value")
+                .filter(|_| name == "argvalues");
+        }
+        positional += usize::from(arg.kind() != "comment");
+        (positional == 2).then_some(arg)
+    })?;
+    let is_written_out = matches!(values.kind(), "list" | "tuple" | "set");
+    Some(list_cases(values, is_written_out, src))
+}
+
+/// Name of the test or class that a decorator stands on.
+fn decorated_name<'a>(decorator: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
+    let definition = decorator.parent()?.child_by_field_name("definition")?;
+    definition.child_by_field_name("name")?.utf8_text(src).ok()
+}
+
+fn indent(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// Start of a `@pytest.mark.parametrize` whose list the hunk only shows the end of: `])` with a test
+/// or another mark on the very next line.
+fn parametrize_head(snippet: &str) -> Option<String> {
+    let (closing, _) = unmatched(snippet, "#");
+    let end = (1..closing.len()).find(|&i| {
+        let (at, ch) = closing[i];
+        let line = snippet[..at].rsplit('\n').next().unwrap_or_default();
+        let next = snippet[at..].split('\n').nth(1).unwrap_or_default();
+        let is_decorated = ["def test", "async def test", "@pytest."]
+            .iter()
+            .any(|start| next.trim_start().starts_with(start));
+        (closing[i - 1].1, ch) == (']', ')') && is_decorated && indent(line) == indent(next)
+    })?;
+    Some(reopened(
+        "@pytest.mark.parametrize(\"_\", [",
+        &closing[..end - 1],
+    ))
+}
+
 #[derive(Default)]
 struct PySideItems {
     tests: Vec<PyItem>,
@@ -399,6 +455,7 @@ struct PySideItems {
     broad_excepts: Vec<PyItem>,
     tolerances: Vec<PyTolerance>,
     parametrizes: Vec<PyParametrize>,
+    cases: Cases,
 }
 
 fn is_inside_conditional_guard(node: Node<'_>) -> bool {
@@ -422,12 +479,22 @@ fn extract_side_items(
         return;
     }
 
+    let mut padded = parametrize_head(snippet).unwrap_or_default() + snippet;
+    let (_, opening) = unmatched(&padded, "#");
+    let cut_line = opening
+        .first()
+        .and_then(|&(at, _)| padded[..at].rsplit('\n').next())
+        .filter(|l| l.trim_start().starts_with('@') && l.ends_with("parametrize"));
+
     // If a snippet ends with a `def ...:` or decorator with no body, append a dummy pass.
-    let mut padded = snippet.to_string();
     let last_non_empty = snippet.lines().rev().find(|l| !l.trim().is_empty());
-    if let Some(last) = last_non_empty {
+    if let Some(cut_line) = cut_line {
+        let (indent, end) = (indent(cut_line), closed(&opening));
+        let test = format!("{end}\n{indent}def {UNSEEN}():\n{indent}    pass\n");
+        padded.push_str(&test);
+    } else if let Some(last) = last_non_empty {
         if last.trim().starts_with('@') {
-            padded.push_str("def __tw_dummy__():\n    pass\n");
+            padded.push_str(&format!("def {UNSEEN}():\n    pass\n"));
         } else if last.trim().ends_with(':') {
             padded.push_str("    pass\n");
         }
@@ -459,6 +526,11 @@ fn extract_side_items(
                 continue;
             }
             "decorator" => {
+                if let (Some(cases), Some(name)) =
+                    (parametrize_cases(node, src), decorated_name(node, src))
+                {
+                    out.cases.add(name, cases, line_map, 0);
+                }
                 if let Some(line_no) = touches_changed(start_row, end_row, line_map, 0) {
                     if let Ok(text) = node.utf8_text(src) {
                         if is_skip_decorator(text) {
@@ -537,7 +609,7 @@ fn extract_side_items(
             "function_definition" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(name) = name_node.utf8_text(src) {
-                        if name.starts_with("test_") && name != "__tw_dummy__" {
+                        if name.starts_with("test_") && name != UNSEEN {
                             if let Some(line_no) = touches_changed(
                                 name_node.start_position().row,
                                 name_node.end_position().row,

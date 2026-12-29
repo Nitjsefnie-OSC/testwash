@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
+use crate::analyzer::cases::{case_row, CaseKind, Cases, UNSEEN};
 use crate::analyzer::{
     build_hunk_side, cancel_unchanged, is_self_comparison, is_test_path, normalize_ws,
     touches_changed, FileAnalysis,
@@ -154,6 +155,47 @@ fn method_has_test_attr(node: Node<'_>, src: &[u8]) -> bool {
     false
 }
 
+/// Kind of a PHPUnit attribute that gives a test its data.
+fn data_attribute_kind(attribute: Node<'_>, src: &[u8]) -> Option<CaseKind> {
+    let name = attribute.named_child(0)?.utf8_text(src).ok()?;
+    match name.rsplit('\\').next()? {
+        "TestWith" | "TestWithJson" => Some(CaseKind::Case),
+        "DataProvider" | "DataProviderExternal" => Some(CaseKind::Source),
+        _ => None,
+    }
+}
+
+/// Changed cases of a method: its `#[TestWith(...)]` attributes.
+fn add_method_cases(
+    method: Node<'_>,
+    name: &str,
+    src: &[u8],
+    line_map: &[(usize, bool)],
+    row_offset: usize,
+    cases: &mut Cases,
+) {
+    let mut add = |kind, node| {
+        let rows = (kind, vec![case_row(node, src)]);
+        cases.add(name, rows, line_map, row_offset);
+    };
+    let parameters = method.child_by_field_name("parameters");
+    if let Some(none) = parameters.filter(|list| list.named_child_count() == 0) {
+        add(CaseKind::PlainTest, none);
+    }
+    let mut cursor = method.walk();
+    for list in method.children_by_field_name("attributes", &mut cursor) {
+        let mut cursor = list.walk();
+        for group in list.named_children(&mut cursor) {
+            let mut cursor = group.walk();
+            for attribute in group.named_children(&mut cursor) {
+                if let Some(kind) = data_attribute_kind(attribute, src) {
+                    add(kind, attribute);
+                }
+            }
+        }
+    }
+}
+
 fn extract_side_items(
     parser: &mut Parser,
     raw_snippet: &str,
@@ -161,10 +203,22 @@ fn extract_side_items(
     tests: &mut Vec<PhpItem>,
     skips: &mut Vec<PhpSkip>,
     asserts: &mut Vec<PhpAssert>,
+    cases: &mut Cases,
 ) {
     if raw_snippet.trim().is_empty() {
         return;
     }
+    // A hunk may end between the attributes of a method: give them one to stand on.
+    let ends_with_attribute = raw_snippet
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .is_some_and(|l| l.trim_start().starts_with("#["));
+    let padded = format!("{raw_snippet}\nfunction {UNSEEN}() {{}}\n");
+    let raw_snippet = if ends_with_attribute {
+        padded.as_str()
+    } else {
+        raw_snippet
+    };
     let has_class = raw_snippet
         .lines()
         .any(|l| l.trim_start().contains("class "));
@@ -201,6 +255,7 @@ fn extract_side_items(
             "method_declaration" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Ok(name) = name_node.utf8_text(src) {
+                        add_method_cases(node, name, src, line_map, row_offset, cases);
                         if name.starts_with("test") || method_has_test_attr(node, src) {
                             if let Some(line_no) = touches_changed(
                                 name_node.start_position().row,
@@ -333,6 +388,8 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
     let mut add_skips = Vec::new();
     let mut rem_asserts = Vec::new();
     let mut add_asserts = Vec::new();
+    let mut rem_cases = Cases::default();
+    let mut add_cases = Cases::default();
 
     for hunk in &file.hunks {
         let (old_src, old_map) = build_hunk_side(&hunk.lines, LineKind::Removed, false);
@@ -344,6 +401,7 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
             &mut rem_tests,
             &mut rem_skips,
             &mut rem_asserts,
+            &mut rem_cases,
         );
         extract_side_items(
             &mut parser,
@@ -352,6 +410,7 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
             &mut add_tests,
             &mut add_skips,
             &mut add_asserts,
+            &mut add_cases,
         );
     }
 
@@ -373,6 +432,14 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
         })
         .collect();
     let out_added_tests = add_tests_left.into_iter().map(|i| i.key).collect();
+
+    findings.extend(rem_cases.lost_findings(
+        add_cases,
+        "php/deleted-test",
+        Language::Php,
+        &path,
+        "PHP test method",
+    ));
 
     let (_, new_skips) = cancel_unchanged(rem_skips, add_skips, |i| i.key.clone());
     for item in new_skips {
