@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
-use crate::analyzer::cases::{case_row, completion, list_rows, unmatched, CaseRows, Cases, UNSEEN};
+use crate::analyzer::cases::{case_row, closed, list_rows, unmatched, CaseRows, Cases, UNSEEN};
 use crate::analyzer::fluent::{is_description, FluentChain, FluentChecks, ASSERT_THAT};
 use crate::analyzer::java::{
     annotation_cases, annotation_simple_name, is_conditional_skip_annotation, is_skip_annotation,
@@ -296,8 +296,27 @@ fn kotest_block<'a>(node: Node<'a>, src: &[u8]) -> Option<KotestBlock<'a>> {
 /// as one: as statements, as the end of a class and as members of a class. The rows stay the same.
 fn completed(raw: &str) -> [String; 3] {
     let (closing, opening) = unmatched(raw, "//");
+    // An annotation at the end needs a function to stand on.
+    let is_annotation = |head: &str| {
+        let name = head.trim_start().strip_prefix('@');
+        name.is_some_and(|name| !name.contains(char::is_whitespace))
+    };
+    let cut = opening.iter().position(|&(at, _)| {
+        let line = raw[..at].rsplit('\n').next();
+        line.is_some_and(is_annotation)
+    });
+    let ends_with_annotation = raw
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .is_some_and(|l| l.trim_start().starts_with('@'));
+    let (outer, inner) = opening.split_at(cut.unwrap_or(opening.len()));
     let function = format!("fun {UNSEEN}() {{");
-    let tail = completion(raw, &opening, &function);
+    let mut tail = closed(inner);
+    if cut.is_some() || ends_with_annotation {
+        tail.push_str(&format!("\n{function}}}\n"));
+    }
+    tail.push_str(&closed(outer));
+    let tail = tail.replace('}', "\n}");
 
     let closers: String = closing.iter().rev().map(|(_, bracket)| *bracket).collect();
     let head = |closers: &str, blocks: &[&str]| -> String {

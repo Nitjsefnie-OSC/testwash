@@ -221,27 +221,6 @@ pub fn is_self_comparison(lhs: &str, rhs: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// The arguments in `inner`, the text between the brackets of a call, split at its own commas.
-pub fn top_level_args(inner: &str) -> Vec<&str> {
-    let mut depth = 0usize;
-    let (mut in_string, mut is_escaped) = (false, false);
-    let args = inner.split(|ch| {
-        if in_string {
-            in_string = is_escaped || ch != '"';
-            is_escaped = ch == '\\' && !is_escaped;
-            return false;
-        }
-        match ch {
-            '"' => in_string = true,
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        ch == ',' && depth == 0
-    });
-    args.map(str::trim).collect()
-}
-
 /// Build one side of a hunk (`Context` + `Removed` for old side, `Context` + `Added` for new side).
 /// Returns `(snippet, line_map)` where `line_map[row] = (1-based line number, is_changed)`.
 pub fn build_hunk_side(

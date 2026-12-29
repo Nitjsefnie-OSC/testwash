@@ -1,4 +1,4 @@
-use crate::analyzer::{is_self_comparison, is_test_path, normalize_ws, top_level_args};
+use crate::analyzer::{is_test_path, normalize_ws};
 use crate::diff::{DiffLine, FileDiff, LineKind};
 use crate::model::{Finding, Language, Severity};
 
@@ -28,39 +28,11 @@ fn is_fluent_tautology(compact: &str) -> bool {
         })
 }
 
-/// `#expect(true)` or `#require(x == x)` (Swift Testing), `XCTAssertTrue(true)` or
-/// `XCTAssertEqual(1, 1)` (XCTest), also with a message.
-fn is_swift_tautology(line: &str) -> bool {
-    let line = line.strip_prefix("try ").unwrap_or(line);
-    let Some((name, inner)) = line.strip_suffix(')').and_then(|call| call.split_once('(')) else {
-        return false;
-    };
-    let args = top_level_args(inner);
-    let first = args[0];
-    let is_true = || {
-        matches!(first, "true" | "Bool(true)" | "!false")
-            || first.split_once("==").is_some_and(|(lhs, rhs)| {
-                !rhs.contains(['=', '&', '|'])
-                    && !lhs.contains(['&', '|'])
-                    && is_self_comparison(lhs, rhs)
-            })
-    };
-    match name {
-        "#expect" | "#require" | "XCTAssert" | "XCTAssertTrue" => is_true(),
-        "XCTAssertFalse" => matches!(first, "false" | "!true"),
-        "XCTAssertNil" => first == "nil",
-        "XCTAssertEqual" | "XCTAssertIdentical" => args
-            .get(1)
-            .is_some_and(|rhs| is_self_comparison(first, rhs)),
-        _ => false,
-    }
-}
-
 fn is_tautology_line(content: &str) -> bool {
     let norm = normalize_ws(content);
     let t = norm.trim().trim_end_matches(';');
     let compact = t.replace(' ', "");
-    if is_fluent_tautology(&compact) || is_swift_tautology(t) {
+    if is_fluent_tautology(&compact) {
         return true;
     }
     if let Some(rest) = t.strip_prefix("assert ") {
@@ -1168,9 +1140,7 @@ pub fn collect_findings(files: &[FileDiff]) -> Vec<Finding> {
                     continue;
                 }
                 let trimmed = dl.content.trim();
-                if trimmed.starts_with("//")
-                    || (trimmed.starts_with('#') && lang != Language::Swift)
-                {
+                if trimmed.starts_with("//") || trimmed.starts_with('#') {
                     continue;
                 }
                 let line_no = dl.new_line.unwrap_or(1);

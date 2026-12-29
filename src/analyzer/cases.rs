@@ -115,30 +115,6 @@ pub fn closed(opening: &[(usize, char)]) -> String {
     reopened("", opening)
 }
 
-/// What ends `raw`, whose `opening` brackets its hunk leaves open. An annotation that is cut off, or
-/// that stands at the end, gets a function to stand on, which `function` opens.
-pub fn completion(raw: &str, opening: &[(usize, char)], function: &str) -> String {
-    let is_annotation = |head: &str| {
-        let name = head.trim_start().strip_prefix('@');
-        name.is_some_and(|name| !name.contains(char::is_whitespace))
-    };
-    let cut = opening.iter().position(|&(at, _)| {
-        let line = raw[..at].rsplit('\n').next();
-        line.is_some_and(is_annotation)
-    });
-    let ends_with_annotation = raw
-        .lines()
-        .rfind(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.trim_start().starts_with('@'));
-    let (outer, inner) = opening.split_at(cut.unwrap_or(opening.len()));
-    let mut tail = closed(inner);
-    if cut.is_some() || ends_with_annotation {
-        tail.push_str(&format!("\n{function}}}\n"));
-    }
-    tail.push_str(&closed(outer));
-    tail.replace('}', "\n}")
-}
-
 /// Changed cases of one side of a file, and the methods that its hunks show.
 #[derive(Default)]
 pub struct Cases {
