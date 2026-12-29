@@ -938,13 +938,21 @@ index 1111111..2222222 100644
 
     /// Lines of the `deep/dead-guard-or-swallow` findings when `body` is added to a test at `path`.
     fn dead_guard_or_swallow_hits(path: &str, body: &str) -> Vec<String> {
-        let mut diff = format!(
-            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,{} @@\n context\n",
-            body.lines().count() + 1
-        );
+        let mut hunk = " context\n".to_string();
         for line in body.lines() {
-            diff.push_str(&format!("+{line}\n"));
+            hunk.push_str(&format!("+{line}\n"));
         }
+        dead_guard_or_swallow_hunk_hits(path, &hunk)
+    }
+
+    /// The same for the lines of a hunk with their `+`, `-` and space marks.
+    fn dead_guard_or_swallow_hunk_hits(path: &str, hunk: &str) -> Vec<String> {
+        let count = |mark| hunk.lines().filter(|l| !l.starts_with(mark)).count();
+        let diff = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n{hunk}",
+            count('+'),
+            count('-')
+        );
         collect_findings(&parse_unified_diff(&diff))
             .into_iter()
             .filter(|f| f.rule_id == "deep/dead-guard-or-swallow")
@@ -1078,6 +1086,124 @@ index 1111111..2222222 100644
                 !hits.is_empty(),
                 "expected empty/comment-only catch hit for {path}: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn dead_guard_or_swallow_catches_log_only_except() {
+        for handler in [
+            "except Exception as e:\n        print(e)",
+            "except Exception: print('failed')  # flaky",
+            "except:  # noqa: E722\n        # flaky\n\n        print('(skipped')",
+            "except AssertionError as exc:\n        logging.warning(\n            'failed: %s',\n            exc,\n        )",
+            "except (ValueError, AssertionError):\n        logger.exception('failed'); print('x')",
+            "except BaseException:\n        self.logger.error('failed')\n        pass",
+            "except ValueError:\n        raise\n    except Exception as e:\n        LOG.info(e)\n    finally:\n        close()",
+        ] {
+            let block = format!("    try:\n        assert verify('bad') is False\n    {handler}");
+            let hits = dead_guard_or_swallow_hits("tests/test_auth.py", &block);
+            assert_eq!(hits.len(), 1, "{handler}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn dead_guard_or_swallow_ignores_except_that_acts_or_guards_no_assertion() {
+        for block in [
+            "    try:\n        assert run() == 1\n    except Exception as e:\n        print(e)\n        raise",
+            "    try:\n        assert run() == 1\n    except Exception as e:\n        print(e); raise",
+            "    try:\n        assert run() == 1\n    except Exception as e:\n        errors.append(e)",
+            "    try:\n        assert run() == 1\n    except Exception as e:\n        log.append(e)",
+            "    try:\n        assert run() == 1\n    except ValueError as e:\n        print(e)",
+            "    try:\n        run()\n    except Exception as e:\n        print(e)\n    assert done()",
+            "    assert run() == 1\n    try:\n        clean_up()\n    except Exception as e:\n        print(e)",
+            "    try:\n        run()\n    except ValueError as e:\n        assert e.args\n    except Exception as e:\n        print(e)",
+            "    try:\n        run()\n        pytest.fail('no error')\n    except Exception as e:\n        print(e)",
+        ] {
+            let hits = dead_guard_or_swallow_hits("tests/test_run.py", block);
+            assert!(hits.is_empty(), "{block}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn dead_guard_or_swallow_catches_inert_recover() {
+        for handler in [
+            "defer func() { recover() }()",
+            "defer func() { _ = recover() }()",
+            "defer func() {\n\t\t// flaky\n\t\trecover()\n\t}()",
+            "defer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tt.Logf(\"recovered: (%v\", r)\n\t\t}\n\t}()",
+            "defer func() {\n\t\tr := recover()\n\t\tif r != nil {\n\t\t\tfmt.Println(\n\t\t\t\t\"recovered\",\n\t\t\t\tr,\n\t\t\t)\n\t\t}\n\t}()",
+            "defer func() {\n\t\tif recover() != nil {\n\t\t\tlog.Print(\"recovered\")\n\t\t}\n\t}()",
+        ] {
+            let test = format!(
+                "func TestAuth(t *testing.T) {{\n\t{handler}\n\tif verify(\"bad\") {{\n\t\tt.Fatal(\"accepted\")\n\t}}\n}}"
+            );
+            let hits = dead_guard_or_swallow_hits("auth_test.go", &test);
+            assert_eq!(hits.len(), 1, "{handler}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn dead_guard_or_swallow_ignores_recover_that_checks_the_panic() {
+        for body in [
+            "\tdefer func() {\n\t\tif r := recover(); r == nil {\n\t\t\tt.Error(\"no panic\")\n\t\t}\n\t}()\n\trun()",
+            "\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tt.Errorf(\"panic: %v\", r)\n\t\t}\n\t}()\n\trun()",
+            "\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tt.Log(r)\n\t\t} else {\n\t\t\tt.Error(\"no panic\")\n\t\t}\n\t}()\n\trun()",
+            "\tdefer func() { got = recover() }()\n\trun()",
+            "\tdefer func() { _ = recover() }()\n\trun()\n\tt.Fatal(\"no panic\")",
+            "\tdefer func() { t.Log(\"done\") }()\n\trun()",
+        ] {
+            let test = format!("func TestRun(t *testing.T) {{\n{body}\n}}");
+            let hits = dead_guard_or_swallow_hits("run_test.go", &test);
+            assert!(hits.is_empty(), "{body}: {hits:?}");
+        }
+        let fake = "func (f *fakeServer) handle() {\n\tdefer func() { recover() }()\n\tf.run()\n}";
+        let hits = dead_guard_or_swallow_hits("run_test.go", fake);
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn dead_guard_or_swallow_catches_ignored_result_in_place_of_unwrap() {
+        for change in [
+            "-    save(&item).unwrap();\n+    let _ = save(&item);",
+            "-    save(&item).expect(\"saved\");\n+    let _ = save(&item); // flaky",
+            "-    let saved = save(&item)?;\n-    assert_eq!(saved.id, 1);\n+    let _ = save(&item);",
+            "-    store\n-        .save(\n-            &item,\n-            \"key\",\n-        )\n-        .await\n-        .unwrap();\n+    let _ = store.save(&item, \"key\").await;",
+            "-    store\n+    let _ = store\n         .save(&item)\n-        .await\n-        .unwrap();\n+        .await;",
+        ] {
+            let hunk = format!(" #[tokio::test]\n async fn saves() {{\n{change}\n }}\n");
+            let hits = dead_guard_or_swallow_hunk_hits("tests/store.rs", &hunk);
+            assert_eq!(hits.len(), 1, "{change}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn dead_guard_or_swallow_ignores_let_underscore_that_drops_no_check() {
+        for (header, change) in [
+            ("#[test]\n fn saves() {", "+    let _ = remove(&path);"),
+            (
+                "#[test]\n fn saves() {",
+                "     save(&item).unwrap();\n+    let _ = save(&item);",
+            ),
+            (
+                "#[test]\n fn saves() {",
+                "-    save(&item).unwrap();\n+    let _ = save(&item).unwrap();",
+            ),
+            (
+                "#[test]\n fn saves() {",
+                "-    store.save(&item).unwrap();\n+    let _ = save(&item);",
+            ),
+            (
+                "#[test]\n fn saves() {",
+                "-    let _guard = save(&item);\n+    let _ = save(&item);",
+            ),
+            (
+                "}\n \n fn helper() {",
+                "-    save(&item).unwrap();\n+    let _ = save(&item);",
+            ),
+        ] {
+            let hunk = format!(" {header}\n{change}\n }}\n");
+            let hits = dead_guard_or_swallow_hunk_hits("tests/store.rs", &hunk);
+            assert!(hits.is_empty(), "{header} {change}: {hits:?}");
         }
     }
 }
