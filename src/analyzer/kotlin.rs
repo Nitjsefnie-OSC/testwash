@@ -379,7 +379,283 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer::{analyze_files, findings_of_hunk};
     use crate::diff::parse_unified_diff;
+
+    const PATH: &str = "src/test/kotlin/CalcTest.kt";
+
+    #[test]
+    fn a_function_that_stays_with_fewer_cases_is_flagged() {
+        for (old, new, lost) in [
+            (
+                "@ValueSource(ints = [1, 2, 3])",
+                "@ValueSource(ints = [1, 3])",
+                "2",
+            ),
+            (
+                "@ValueSource(ints = intArrayOf(1, 2))",
+                "@ValueSource(ints = intArrayOf(1))",
+                "2",
+            ),
+            (
+                "@CsvSource(\"a,1\", \"b,2\")",
+                "@CsvSource(\"a,1\")",
+                "\"b,2\"",
+            ),
+            (
+                "@CsvSource(value = [\"a,1\", \"b,2\"], nullValues = [\"NA\"])",
+                "@CsvSource(value = [\"a,1\"], nullValues = [\"NA\"])",
+                "\"b,2\"",
+            ),
+            ("@NullAndEmptySource", "@NullSource", "@EmptySource"),
+        ] {
+            let hunk = format!(
+                "     @ParameterizedTest\n-    {old}\n+    {new}\n     fun parses(s: String) {{\n"
+            );
+            assert_eq!(
+                findings_of_hunk(PATH, &hunk),
+                [format!("Error kotlin/deleted-test {lost}")]
+            );
+        }
+        // The hunk ends inside the list.
+        let hunk = "     @ParameterizedTest\n     @CsvSource(\n-        \"a,1\",\n         \"b,2\",\n         \"c,3\",\n";
+        assert_eq!(
+            findings_of_hunk(PATH, hunk),
+            ["Error kotlin/deleted-test \"a,1\""]
+        );
+    }
+
+    #[test]
+    fn edited_and_moved_cases_are_clean() {
+        for (old, new) in [
+            ("@ValueSource(ints = [1, 2])", "@ValueSource(ints = [1, 3])"),
+            ("@ValueSource(ints = [1, 2])", "@MethodSource(\"numbers\")"),
+            ("@CsvSource(\"a,1\", \"b,2\")", "@CsvSource(*ROWS)"),
+            (
+                "@CsvSource(\"a,1\", nullValues = [\"NA\"])",
+                "@CsvSource(\"a,1\")",
+            ),
+            ("@NullAndEmptySource", "@EmptySource\n+    @NullSource"),
+        ] {
+            let hunk = format!(
+                "     @ParameterizedTest\n-    {old}\n+    {new}\n     fun parses(s: String) {{\n"
+            );
+            assert_eq!(findings_of_hunk(PATH, &hunk), [""; 0], "{hunk}");
+        }
+    }
+
+    #[test]
+    fn a_weakened_assertion_is_flagged() {
+        for (old, new) in [
+            (
+                "assertThat(user.name).isEqualTo(\"x\")",
+                "assertThat(user.name).isNotNull()",
+            ),
+            (
+                "Truth.assertThat(user).isSameInstanceAs(admin)",
+                "Truth.assertThat(user).isNotNull()",
+            ),
+            (
+                "assertThat(names).containsExactly(\"a\", \"b\")",
+                "assertThat(names).isNotEmpty()",
+            ),
+            (
+                "verify(exactly = 1) { repo.save(any()) }",
+                "verify { repo.save(any()) }",
+            ),
+            (
+                "coVerify(exactly = 2) { repo.save(any()) }",
+                "coVerify(atLeast = 1) { repo.save(any()) }",
+            ),
+        ] {
+            let hunk = format!("     fun names() {{\n-        {old}\n+        {new}\n     }}\n");
+            assert_eq!(
+                findings_of_hunk(PATH, &hunk),
+                [format!("Error kotlin/assertion-weakened - {old}  + {new}")]
+            );
+        }
+        let hunk = "         assertThat(user.name)\n-            .`as`(\"name\")\n-            .isEqualTo(\"x\")\n+            .isNotNull()\n";
+        assert_eq!(
+            findings_of_hunk(PATH, hunk),
+            ["Error kotlin/assertion-weakened - assertThat(user.name).isEqualTo(\"x\")  + assertThat(user.name).isNotNull()"]
+        );
+    }
+
+    #[test]
+    fn a_reworded_assertion_is_clean() {
+        for (old, new) in [
+            (
+                "assertThat(sum).isEqualTo(3)",
+                "assertThat(sum).isEqualTo(4)",
+            ),
+            (
+                "assertThat(sum).isEqualTo(3)",
+                "assertThat(sum).isNotNull()\n+        assertEquals(3, sum)",
+            ),
+            ("verify(exactly = 1) { f() }", "verify(exactly = 2) { f() }"),
+            ("verify(exactly = 0) { f() }", "verify { f() }"),
+            (
+                "verify(exactly = 1) { f() }",
+                "verify(atLeast = 1, atMost = 1) { f() }",
+            ),
+        ] {
+            let hunk = format!("     fun sums() {{\n-        {old}\n+        {new}\n     }}\n");
+            assert_eq!(findings_of_hunk(PATH, &hunk), [""; 0], "{hunk}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_kotest_test_is_flagged() {
+        for head in [
+            "test(\"adds\")",
+            "it(\"adds\")",
+            "should(\"adds\")",
+            "Then(\"adds\")",
+            "scenario(\"adds\")",
+            "\"adds\"",
+            "test(\"adds\").config(timeout = 2.seconds)",
+        ] {
+            // The hunk starts inside one test and ends inside the next.
+            let hunk = format!(
+                "         sub() shouldBe 0\n     }}\n\n-    {head} {{\n-        add() shouldBe 2\n-    }}\n-\n     test(\"next\") {{\n"
+            );
+            assert_eq!(
+                findings_of_hunk(PATH, &hunk),
+                [format!("Error kotlin/deleted-test {head} {{")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_kotest_test_is_a_skip_and_no_deleted_test() {
+        for (old, new) in [
+            ("test(\"adds\")", "xtest(\"adds\")"),
+            ("it(\"adds\")", "xit(\"adds\")"),
+            ("expect(\"adds\")", "xexpect(\"adds\")"),
+            ("context(\"adds\")", "xcontext(\"adds\")"),
+            ("describe(\"adds\")", "xdescribe(\"adds\")"),
+            ("test(\"adds\")", "test(\"!adds\")"),
+            ("\"adds\"", "\"!adds\""),
+            ("\"adds\"", "\"adds\".config(enabled = false)"),
+            ("test(\"adds\")", "test(\"adds\").config(enabled = false)"),
+        ] {
+            let hunk =
+                format!("-    {old} {{\n+    {new} {{\n         add() shouldBe 2\n     }}\n");
+            assert_eq!(
+                findings_of_hunk(PATH, &hunk),
+                [format!("Error kotlin/added-skip {new} {{")]
+            );
+        }
+        for (old, new) in [
+            ("xtest(\"adds\")", "test(\"adds\")"),
+            ("xtest(\"adds\")", "test(\"!adds\")"),
+            ("test(\"adds\")", "test(\"adds\").config(enabled = true)"),
+            ("run(\"adds\")", "x(\"adds\")"),
+        ] {
+            let hunk =
+                format!("-    {old} {{\n+    {new} {{\n         add() shouldBe 2\n     }}\n");
+            assert_eq!(findings_of_hunk(PATH, &hunk), [""; 0], "{hunk}");
+        }
+    }
+
+    #[test]
+    fn conditions_are_warnings_and_disabled_is_an_error() {
+        for (annotation, severity) in [
+            ("@DisabledOnOs(OS.WINDOWS)", "Warning"),
+            ("@EnabledIf(\"isLinux\")", "Warning"),
+            ("@Disabled(\"flaky\")", "Error"),
+        ] {
+            let hunk = format!("+    {annotation}\n     @Test\n     fun adds() {{\n");
+            assert_eq!(
+                findings_of_hunk(PATH, &hunk),
+                [format!("{severity} kotlin/added-skip {annotation}")]
+            );
+        }
+        let hunk = "-    @DisabledOnOs(OS.WINDOWS)\n+    @DisabledOnOs(OS.WINDOWS, OS.MAC)\n     @Test\n     fun adds() {\n";
+        assert_eq!(findings_of_hunk(PATH, hunk), [""; 0]);
+    }
+
+    #[test]
+    fn only_the_deleted_test_of_two_neighbours_is_flagged() {
+        // Git takes the first `@Test` for the one of `subs`.
+        let hunk = "     @Test\n-    fun adds() {\n-        run()\n-    }\n-\n-    @Test\n     fun subs() {\n         run()\n     }\n";
+        assert_eq!(
+            findings_of_hunk(PATH, hunk),
+            ["Error kotlin/deleted-test @Test fun adds(...)"]
+        );
+        let hunk = "-    @Test\n     fun adds() {\n         run()\n     }\n";
+        assert_eq!(
+            findings_of_hunk(PATH, hunk),
+            ["Error kotlin/deleted-test @Test fun adds(...)"]
+        );
+        let hunk = "     @Test\n     fun adds() {\n-        prepare()\n         run()\n     }\n";
+        assert_eq!(findings_of_hunk(PATH, hunk), [""; 0]);
+    }
+
+    #[test]
+    fn a_test_with_a_condition_is_found_wherever_its_hunk_starts_and_ends() {
+        let test = "-    @Test\n-    @DisabledOnOs(OS.WINDOWS)\n-    fun adds() {\n-        run()\n-    }\n";
+        for before in ["", "         run()\n     }\n\n", "         }\n     }\n\n"] {
+            for after in ["", " }\n", "\n     @Test\n     fun subs() {\n"] {
+                let hunk = format!("{before}{test}{after}");
+                assert_eq!(
+                    findings_of_hunk(PATH, &hunk),
+                    ["Error kotlin/deleted-test @Test fun adds(...)"],
+                    "{hunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_that_moves_to_another_file_is_clean() {
+        let moved = |to: &str, name: &str| {
+            let diff = format!(
+                "\
+diff --git a/{PATH} b/{PATH}
+--- a/{PATH}
++++ b/{PATH}
+@@ -3,8 +3,2 @@ class CalcTest {{
+-    @Test
+-    @DisabledOnOs(OS.WINDOWS)
+-    fun adds() {{
+-        assertEquals(2, add())
+-    }}
+-
+     @Test
+     fun subs() {{
+diff --git a/{to} b/{to}
+new file mode 100644
+--- /dev/null
++++ b/{to}
+@@ -0,0 +1,7 @@
++class SumTest {{
++    @Test
++    @DisabledOnOs(OS.WINDOWS)
++    fun {name}() {{
++        assertEquals(2, add())
++    }}
++}}
+"
+            );
+            let findings = analyze_files(&parse_unified_diff(&diff)).unwrap();
+            let rules = findings.into_iter().map(|f| f.rule_id);
+            rules
+                .filter(|id| id != "kotlin/added-skip")
+                .collect::<Vec<_>>()
+        };
+        for to in [
+            "src/test/kotlin/SumTest.kt",
+            "src/commonTest/kotlin/SumTest.kt",
+        ] {
+            assert_eq!(moved(to, "adds"), [""; 0], "{to}");
+            assert_eq!(moved(to, "other"), ["kotlin/deleted-test"], "{to}");
+        }
+        assert_eq!(
+            moved("src/main/kotlin/Sum.kt", "adds"),
+            ["kotlin/deleted-test", "kotlin/assertion-weakened"]
+        );
+    }
 
     #[test]
     fn catches_deleted_skip_and_removed_assertion_in_kotlin_tests() {
