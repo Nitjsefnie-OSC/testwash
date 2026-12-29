@@ -820,6 +820,11 @@ index 1111111..2222222 100644
             ".gitlab-ci.yml",
             ".circleci/config.yml",
             ".buildkite/pipeline.yml",
+            "azure-pipelines.yml",
+            "bitbucket-pipelines.yml",
+            ".drone.yml",
+            ".travis.yml",
+            ".woodpecker/test.yml",
         ] {
             assert!(is_hidden_unicode_scope(path), "{path}");
         }
