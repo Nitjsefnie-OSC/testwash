@@ -688,4 +688,181 @@ index 1111111..2222222 100644
         assert!(ci_patterns("azure-pipelines.yml", &benign).is_empty());
         assert!(ci_patterns("other-azure.yml", &added[..3]).is_empty());
     }
+
+    fn config_patterns(path: &str, body: &str) -> Vec<String> {
+        let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{body}");
+        let findings: Vec<_> = parse_unified_diff(&diff)
+            .iter()
+            .flat_map(analyze_test_config)
+            .collect();
+        findings
+            .into_iter()
+            .map(|f| {
+                assert_eq!(f.rule_id, "ci/workflow-weakened");
+                let pattern = f.message.split_once(" weakened with `").expect("pattern").1;
+                format!("{}: {}", f.line, pattern.trim_end_matches('`'))
+            })
+            .collect()
+    }
+
+    /// Every line added, as in a new file.
+    fn added_config(path: &str, lines: &[&str]) -> Vec<String> {
+        let body: String = lines.iter().map(|line| format!("+{line}\n")).collect();
+        config_patterns(path, &format!("@@ -0,0 +1,{} @@\n{body}", lines.len()))
+    }
+
+    #[test]
+    fn maven_pom_flags_skipped_tests() {
+        let added = [
+            "<skipTests>true</skipTests>",
+            "  <skipITs> true </skipITs>",
+            "<maven.test.skip>true</maven.test.skip> <!-- for now -->",
+            "<!-- was --> <skipTests>true</skipTests>",
+        ];
+        let expected = [
+            "1: <skipTests>true</skipTests>",
+            "2: <skipITs>true</skipITs>",
+            "3: <maven.test.skip>true</maven.test.skip>",
+            "4: <skipTests>true</skipTests>",
+        ];
+        assert_eq!(added_config("app/pom.xml", &added), expected);
+        let benign = [
+            "<skipTests>false</skipTests>",
+            "<skipTests>${skip.unit}</skipTests>",
+            "<!-- <skipTests>true</skipTests> -->",
+            "<!--",
+            "  <maven.test.skip>true</maven.test.skip>",
+            "-->",
+            "<skip>true</skip>",
+            "<version>3.2.5</version>",
+        ];
+        assert!(added_config("pom.xml", &benign).is_empty());
+        assert!(added_config("other.xml", &added).is_empty());
+        assert!(config_patterns(
+            "pom.xml",
+            "@@ -1,1 +1,1 @@\n-<skipTests>true</skipTests>\n+<skipTests>false</skipTests>\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn gradle_flags_a_test_task_that_is_off_or_excluded() {
+        for line in [
+            "test { enabled = false }",
+            "tasks.test { useJUnitPlatform(); enabled = false }",
+            "tasks.named(\"test\") { enabled = false }",
+            "tasks.named('integrationTest').configure { it.enabled = false }",
+            "tasks.withType<Test>().configureEach { isEnabled = false }",
+            "tasks.withType(Test) { enabled false }",
+            "task slowTest(type: Test) { setEnabled(false) }",
+            "test.enabled = false",
+            "tasks.test.enabled=false // flaky",
+            "tasks[\"test\"].enabled = false",
+            "tasks.getByName(\"test\").enabled = false",
+        ] {
+            assert_eq!(
+                added_config("build.gradle.kts", &[line]),
+                ["1: enabled = false"],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            added_config(
+                "ci/build.gradle",
+                &["  commandLine './gradlew', 'build', '-x', ':app:test'"]
+            ),
+            ["1: -x test"]
+        );
+        assert_eq!(
+            config_patterns(
+                "build.gradle",
+                "@@ -8,3 +8,5 @@ test {\n     useJUnitPlatform()\n+    exclude '**/*AuthTest*'\n+    enabled = false\n     maxHeapSize = '1G'\n }\n"
+            ),
+            ["9: exclude", "10: enabled = false"]
+        );
+    }
+
+    #[test]
+    fn gradle_edits_outside_a_test_task_stay_clean() {
+        let benign = [
+            "dependencies {",
+            "  testImplementation(libs.junit) { exclude group: 'org.hamcrest' }",
+            "  implementation 'com.acme:core:1.2.3'",
+            "}",
+            "jar { enabled = false }",
+            "tasks.named(\"bootJar\") { enabled = false }",
+            "jacocoTestReport { enabled = false }",
+            "test {",
+            "  useJUnitPlatform()",
+            "  // enabled = false",
+            "  /* enabled = false",
+            "     exclude '**/*' */",
+            "  enabled = true",
+            "  systemProperty 'url', \"http://${host}/{id}\"",
+            "  reports { junitXml { enabled = false }; html.enabled = false }",
+            "}",
+            "distZip.enabled = false",
+            "exclude '**/*.bin'",
+        ];
+        assert_eq!(added_config("build.gradle", &benign), [""; 0]);
+        assert_eq!(
+            config_patterns(
+                "build.gradle",
+                "@@ -8,3 +8,4 @@ test {\n     useJUnitPlatform()\n }\n+bootJar { enabled = false }\n jar {}\n"
+            ),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn makefile_flags_a_test_target_that_cannot_fail() {
+        let added = [
+            "test: build",
+            "\tcargo test || true",
+            "\t@npm test || exit 0",
+            "\t-cargo test",
+            "\t@-CI=1 $(PYTHON) -m pytest",
+            "\tpytest --ignore=tests/auth",
+            "unit-test: ; @true",
+        ];
+        let expected = [
+            "2: || true",
+            "3: || exit 0",
+            "4: -",
+            "5: -",
+            "6: pytest --ignore",
+            "7: no-op recipe",
+        ];
+        for path in ["Makefile", "GNUmakefile", "mk/rust.mk"] {
+            assert_eq!(added_config(path, &added), expected, "{path}");
+        }
+        assert_eq!(
+            config_patterns(
+                "Makefile",
+                "@@ -12,2 +12,2 @@ test: build\n \t@echo running\n-\tgo test ./...\n+\t-go test ./...\n"
+            ),
+            ["13: -"]
+        );
+    }
+
+    #[test]
+    fn makefile_edits_that_keep_the_tests_stay_clean() {
+        let benign = [
+            ".PHONY: test",
+            "TEST := cargo test || true",
+            "clean:",
+            "\t-rm -rf target || true",
+            "test-clean:",
+            "\trm -rf out || true",
+            "test: export RUST_BACKTRACE = 1",
+            "test: build",
+            "\t# cargo test || true",
+            "\t-rm -rf test",
+            "\t@echo \"# tests\"",
+            "\tcargo test --locked",
+            "lint: test",
+            "\t-cargo clippy",
+        ];
+        assert_eq!(added_config("Makefile", &benign), [""; 0]);
+    }
 }
