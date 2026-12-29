@@ -1886,4 +1886,300 @@ index 1111111..2222222 100644
         ];
         assert_eq!(added_config("Jenkinsfile", &benign), [""; 0]);
     }
+
+    #[test]
+    fn appveyor_flags_tests_that_are_off_or_may_fail() {
+        let added = [
+            "test: off",
+            "test: 'false' # flaky",
+            "  allow_failures:",
+            "  - pytest || true",
+            "  - cmd: npm test || exit 0",
+        ];
+        let expected = [
+            "test: off",
+            "test: off",
+            "allow_failures",
+            "|| true",
+            "|| exit 0",
+        ]
+        .map(|pattern| format!("AppVeyor config weakened with `{pattern}`"));
+        for path in ["appveyor.yml", ".appveyor.yml", "ci/appveyor.yml"] {
+            assert_eq!(ci_patterns(path, &added), expected, "{path}");
+        }
+        let benign = [
+            "test:",
+            "  assemblies: out/*.Tests.dll",
+            "build: off",
+            "# test: off",
+            "  allow_failures: []",
+            "  fast_finish: true",
+        ];
+        assert_eq!(ci_patterns("appveyor.yml", &benign), [""; 0]);
+        assert_eq!(ci_patterns("docs/my-appveyor.yml", &added), [""; 0]);
+    }
+
+    #[test]
+    fn semaphore_flags_swallowed_failures_and_blocks_that_never_run() {
+        let added = [
+            "blocks:",
+            "  - name: Unit tests",
+            "    skip:",
+            "      # flaky",
+            "      when: \"true\"",
+            "    task:",
+            "      jobs:",
+            "        - commands:",
+            "            - bundle exec rspec || true",
+            "  - name: E2E",
+            "    run:",
+            "      when: 'false'",
+            "  - skip: { when: \"true\" }",
+        ];
+        let expected = [
+            "skip: { when: \"true\" }",
+            "|| true",
+            "run: { when: \"false\" }",
+            "skip: { when: \"true\" }",
+        ]
+        .map(|pattern| format!("Semaphore pipeline weakened with `{pattern}`"));
+        for path in [".semaphore/semaphore.yml", ".semaphore/nightly/e2e.yaml"] {
+            assert_eq!(ci_patterns(path, &added), expected, "{path}");
+        }
+        let benign = [
+            "    skip:",
+            "      when: \"branch != 'main'\"",
+            "    run:",
+            "      when: \"true\"",
+            "auto_cancel:",
+            "  running:",
+            "    when: \"true\"",
+            "fail_fast:",
+            "  stop:",
+            "    when: \"true\"",
+            "    # when: \"false\"",
+        ];
+        assert_eq!(ci_patterns(".semaphore/semaphore.yml", &benign), [""; 0]);
+        assert_eq!(ci_patterns("semaphore/semaphore.yml", &added), [""; 0]);
+    }
+
+    #[test]
+    fn justfile_flags_a_test_recipe_that_cannot_fail() {
+        let added = [
+            "set shell := [\"bash\", \"-c\"]",
+            "[group('ci')]",
+            "@test-unit *args='-q': build",
+            "    cargo test {{args}} || true",
+            "    -pytest",
+            "  @-npm test",
+            "test:",
+            "\tgo test ./... \\",
+            "\t  || exit 0",
+            "",
+            "    @true",
+        ];
+        let expected = [
+            "4: || true",
+            "5: -",
+            "6: -",
+            "9: || exit 0",
+            "11: no-op recipe",
+        ];
+        for path in ["justfile", "Justfile", ".justfile", "ci/rust.just"] {
+            assert_eq!(added_config(path, &added), expected, "{path}");
+        }
+        assert_eq!(
+            config_patterns(
+                "justfile",
+                "@@ -12,2 +12,2 @@ test: build\n     echo running\n-    go test ./...\n+    -go test ./...\n"
+            ),
+            ["13: -"]
+        );
+        let benign = [
+            "test := \"cargo test || true\"",
+            "clean:",
+            "    -rm -rf target || true",
+            "test-clean:",
+            "    rm -rf out || true",
+            "test: build",
+            "    # cargo test || true",
+            "    -rm -rf test",
+            "    cargo test --locked",
+            "lint: test",
+            "    -cargo clippy",
+        ];
+        assert_eq!(added_config("justfile", &benign), [""; 0]);
+    }
+
+    #[test]
+    fn taskfile_flags_a_test_task_that_cannot_fail() {
+        let added = [
+            "version: '3'",
+            "tasks:",
+            "  test:unit:",
+            "    desc: Runs the tests",
+            "    ignore_error: true",
+            "    cmds:",
+            "      - go test ./... || true",
+            "      - cmd: \"pytest || exit 0\"",
+            "      - |",
+            "        set +e",
+            "        npm test",
+            "      - cmd: ./check.sh",
+            "        ignore_error: true",
+            "  \"test\": cargo test || true",
+            "  test-e2e:",
+            "    - 'true'",
+            "  ci:",
+            "    cmds:",
+            "    - cargo test || true",
+            "    - cmd: cargo test",
+            "      ignore_error: true",
+            "    - task: test:unit",
+            "      ignore_error: true",
+            "  test-all:",
+            "    cmds: [npm test || true]",
+        ];
+        let expected = [
+            "5: ignore_error: true",
+            "7: || true",
+            "8: || exit 0",
+            "10: set +e",
+            "13: ignore_error: true",
+            "14: || true",
+            "16: no-op recipe",
+            "19: || true",
+            "21: ignore_error: true",
+            "23: ignore_error: true",
+            "25: || true",
+        ];
+        for path in ["Taskfile.yml", "taskfile.yaml", "ci/Taskfile.dist.yml"] {
+            assert_eq!(added_config(path, &added), expected, "{path}");
+        }
+        // The name of the task is above the hunk.
+        assert_eq!(
+            config_patterns(
+                "Taskfile.yml",
+                "@@ -30,2 +30,4 @@ tasks:\n       - go vet ./...\n+      - go test ./... || true\n+      - ./check.sh || true\n     silent: true\n"
+            ),
+            ["31: || true"]
+        );
+    }
+
+    #[test]
+    fn taskfile_edits_that_keep_the_tests_stay_clean() {
+        let benign = [
+            "vars:",
+            "  test: cargo test || true",
+            "tasks:",
+            "  test:",
+            "    desc: Runs the tests || true",
+            "    summary: |",
+            "      cargo test || true",
+            "    vars:",
+            "      FILES: { sh: \"ls || true\" }",
+            "    preconditions:",
+            "      - sh: test -f .env || true",
+            "    cmds:",
+            "      # - cargo test || true",
+            "      - docker rm -f db || true",
+            "      - cmd: cargo test",
+            "        ignore_error: false",
+            "      - defer: ./stop.sh || true",
+            "  lint:",
+            "    ignore_error: true",
+            "    cmds:",
+            "      - cargo clippy || true",
+            "      - cmd: cargo fmt",
+            "        ignore_error: true",
+            "  test-clean: rm -rf out || true",
+        ];
+        assert_eq!(added_config("Taskfile.yml", &benign), [""; 0]);
+        assert_eq!(
+            added_config("docs/tasks.yml", &["test: go test || true"]),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn teamcity_flags_disabled_test_steps_and_ignored_failures() {
+        let added = [
+            "object Build : BuildType({",
+            "  steps {",
+            "    script {",
+            "      enabled = false",
+            "      name = \"Unit tests\"",
+            "      scriptContent = \"./ci/check.sh\"",
+            "    }",
+            "    gradle {",
+            "      tasks = \"clean :app:test\"",
+            "      enabled = false",
+            "    }",
+            "    dotnetTest { projects = \"App.sln\"; enabled = false }",
+            "    script {",
+            "      scriptContent = \"\"\"",
+            "        npm ci",
+            "        CI=1 npm test || true",
+            "      \"\"\".trimIndent()",
+            "      conditions { equals(\"a\", \"b\") }",
+            "      enabled = false",
+            "    }",
+            "    script { scriptContent = \"pytest || exit 0\" }",
+            "  }",
+            "  failureConditions {",
+            "    testFailure = false",
+            "    nonZeroExitCode=false",
+            "  }",
+            "})",
+        ];
+        let expected = [
+            "4: enabled = false",
+            "10: enabled = false",
+            "12: enabled = false",
+            "16: || true",
+            "19: enabled = false",
+            "21: || exit 0",
+            "24: testFailure = false",
+            "25: nonZeroExitCode = false",
+        ];
+        for path in [".teamcity/settings.kts", "app/.teamcity/builds/Test.kt"] {
+            assert_eq!(added_config(path, &added), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn teamcity_edits_that_keep_the_tests_stay_clean() {
+        let benign = [
+            "steps {",
+            "  script {",
+            "    name = \"Unit tests\"",
+            "    scriptContent = \"npm test\"",
+            "    enabled = true",
+            "    // enabled = false",
+            "  }",
+            "  script {",
+            "    name = \"Deploy to test\"",
+            "    scriptContent = \"./deploy.sh || true\"",
+            "    enabled = false",
+            "  }",
+            "  script { scriptContent = \"docker rm -f db || true\" }",
+            "  script { name = \"Upload\"; scriptContent = \"./upload.sh || true\" }",
+            "  gradle {",
+            "    tasks = \"assemble\"",
+            "    enabled = false",
+            "  }",
+            "}",
+            "triggers { vcs { enabled = false } }",
+            "failureConditions {",
+            "  testFailure = true",
+            "  nonZeroExitCode = true",
+            "  supportTestRetry = false",
+            "}",
+        ];
+        assert_eq!(added_config(".teamcity/settings.kts", &benign), [""; 0]);
+        assert_eq!(
+            added_config("app/settings.kts", &["testFailure = false"]),
+            [""; 0]
+        );
+    }
 }

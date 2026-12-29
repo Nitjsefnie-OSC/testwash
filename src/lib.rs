@@ -854,6 +854,11 @@ index 1111111..2222222 100644
             ".drone.yml",
             ".travis.yml",
             ".woodpecker/test.yml",
+            "appveyor.yml",
+            ".semaphore/semaphore.yml",
+            ".teamcity/settings.kts",
+            "Taskfile.yml",
+            "justfile",
         ] {
             assert!(is_hidden_unicode_scope(path), "{path}");
         }
