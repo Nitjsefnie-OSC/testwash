@@ -2184,6 +2184,25 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn a_test_after_a_cleanup_counts() {
+        let added = [
+            "test:",
+            "\trm -rf out; cargo test || true",
+            "\tdocker rm -f db || true; npm test || exit 0",
+            "\tdocker rm -f db || exit 0; npm test",
+        ];
+        let expected = ["2: || true", "3: || exit 0", "4: || exit 0"];
+        assert_eq!(added_config("Makefile", &added), expected);
+        assert_eq!(
+            added_config(
+                "Taskfile.yml",
+                &["tasks:", "  test: rm -rf out; cargo test || true"]
+            ),
+            ["2: || true"]
+        );
+    }
+
+    #[test]
     fn makefile_edits_that_keep_the_tests_stay_clean() {
         let benign = [
             ".PHONY: test",
@@ -2198,6 +2217,11 @@ index 1111111..2222222 100644
             "\t-rm -rf test",
             "\t@echo \"# tests\"",
             "\tcargo test --locked",
+            "\tdocker rm -f db || true",
+            "\t@docker stop db >/dev/null 2>&1 || true; docker rm db &>/dev/null || :; cargo test",
+            "\trm -rf out \\",
+            "\t\t|| true; \\",
+            "\tcargo test --all",
             "lint: test",
             "\t-cargo clippy",
         ];
@@ -2450,6 +2474,7 @@ index 1111111..2222222 100644
             "    # cargo test || true",
             "    -rm -rf test",
             "    cargo test --locked",
+            "    docker rm -f db || true",
             "lint: test",
             "    -cargo clippy",
         ];
@@ -2528,6 +2553,7 @@ index 1111111..2222222 100644
             "    cmds:",
             "      # - cargo test || true",
             "      - docker rm -f db || true",
+            "      - docker rm -f db || true; cargo test",
             "      - cmd: cargo test",
             "        ignore_error: false",
             "      - defer: ./stop.sh || true",

@@ -608,6 +608,7 @@ pub fn analyze(file: &FileDiff) -> Result<FileAnalysis> {
 #[cfg(test)]
 mod tests {
     use crate::analyzer::findings_of_hunk;
+    use crate::diff::parse_unified_diff;
 
     const PATH: &str = "tests/CalcTests.cs";
 
@@ -634,6 +635,13 @@ mod tests {
             findings_of_hunk(PATH, hunk),
             ["Error csharp/deleted-test [InlineData(1)]"]
         );
+        let diff = format!(
+            "diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n@@ -9,5 +9,4 @@\n{hunk}"
+        );
+        let findings = super::analyze(&parse_unified_diff(&diff)[0])
+            .unwrap()
+            .findings;
+        assert_eq!(findings[0].message, "C# test method lost 1 of its cases");
     }
 
     #[test]
